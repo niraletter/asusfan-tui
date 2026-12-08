@@ -1,0 +1,15 @@
+[package]
+name = "asusfan-tui"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "A TUI for fan control and temperature monitoring on ASUS laptops, built in Rust."
+repository = "https://github.com/niraletter/asusfan-tui"
+readme = "README.md"
+keywords = ["asus", "terminal", "fan", "commandline", "tui"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+crossterm = "0.29.0"
+ratatui = "0.29.0"
+serde_json = "1.0.143"

@@ -1,8 +1,9 @@
+use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{
@@ -15,18 +16,22 @@ use ratatui::{
     DefaultTerminal, Frame,
 };
 
-static ASUS_EC_BIN: &str = "/usr/local/bin/asus-fan-control-ec";
-static PATH_PLATFORM_PROFILE: &str = "/sys/firmware/acpi/platform_profile";
+const ASUS_EC_BIN: &str = "/usr/local/bin/asus-fan-control-ec";
+const THERMAL_HELPER_BIN: &str = "/usr/local/bin/asus-thermal-profile";
+const PATH_HWMON: &str = "/sys/class/hwmon";
+const PATH_PLATFORM_PROFILE: &str = "/sys/firmware/acpi/platform_profile";
+const PATH_THROTTLE_POLICY: &str = "/sys/devices/platform/asus-nb-wmi/throttle_thermal_policy";
+const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 // Light (foreground) filled bar colors (same palette as thinkfan-tui)
-static GREEN_LIGHT: Color = Color::Rgb(165, 183, 0); // #a5b700
-static YELLOW_LIGHT: Color = Color::Rgb(227, 168, 43); // #e3a82b
-static RED_LIGHT: Color = Color::Rgb(204, 31, 26); // #cc1f1a
+const GREEN_LIGHT: Color = Color::Rgb(165, 183, 0); // #a5b700
+const YELLOW_LIGHT: Color = Color::Rgb(227, 168, 43); // #e3a82b
+const RED_LIGHT: Color = Color::Rgb(204, 31, 26); // #cc1f1a
 
 // Dark (background) bar colors
-static GREEN_DARK: Color = Color::Rgb(68, 68, 37); // #444425
-static YELLOW_DARK: Color = Color::Rgb(94, 78, 40); // #5e4e28
-static RED_DARK: Color = Color::Rgb(76, 32, 32); // #4c2020
+const GREEN_DARK: Color = Color::Rgb(68, 68, 37); // #444425
+const YELLOW_DARK: Color = Color::Rgb(94, 78, 40); // #5e4e28
+const RED_DARK: Color = Color::Rgb(76, 32, 32); // #4c2020
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sorting {
@@ -60,16 +65,12 @@ fn main() -> io::Result<()> {
     app_result
 }
 
-#[derive(Debug, Default, Clone)]
-pub struct Input {
-    name: String,
+#[derive(Debug, Clone)]
+struct TempSensor {
+    adapter: String,
+    label: String,
+    path: PathBuf,
     temp: f64,
-}
-
-#[derive(Debug, Default, Clone)]
-pub struct Adapter {
-    name: String,
-    inputs: Vec<Input>,
 }
 
 #[derive(Debug)]
@@ -77,84 +78,92 @@ pub struct App {
     exit: bool,
     show_help: bool,
     lines: Vec<String>,
-    adapters: Vec<Adapter>,
+    sensors: Vec<TempSensor>,
     fan_command: FanCommand,
     current_error: String,
     visible_rows: usize,
     scroll_offset: usize,
-    start_row: usize,
-    end_row: usize,
     sorting: Sorting,
-    asus_hwmon: Option<PathBuf>,
+    asus_fan_input: Option<PathBuf>,
+    ec_state_file: PathBuf,
     ec_mode: EcMode,
     fan_rpm: Option<u32>,
     profile: String,
+    needs_refresh: bool,
 }
 
-fn find_asus_hwmon() -> Option<PathBuf> {
-    let entries = fs::read_dir("/sys/class/hwmon").ok()?;
+fn ec_state_file_path() -> PathBuf {
+    let dir = env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/tmp".to_string());
+    PathBuf::from(dir).join("niraletter-fan-control.ec")
+}
+
+fn find_asus_fan_input(hwmon_root: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(hwmon_root).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
         if let Ok(name) = fs::read_to_string(path.join("name")) {
             if name.trim() == "asus" {
-                return Some(path);
+                return Some(path.join("fan1_input"));
             }
         }
     }
     None
 }
 
-fn parse_adapters(json_str: &str) -> Vec<Adapter> {
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(json_str) else {
-        return Vec::new();
-    };
-    let Some(json_obj) = json.as_object() else {
+fn discover_temp_sensors(hwmon_root: &Path) -> Vec<TempSensor> {
+    let Ok(entries) = fs::read_dir(hwmon_root) else {
         return Vec::new();
     };
 
-    let mut adapters = Vec::new();
+    let mut sensors = Vec::new();
 
-    for (adapter_name, adapter_val) in json_obj {
-        let Some(adapter_obj) = adapter_val.as_object() else {
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let adapter = fs::read_to_string(dir.join("name"))
+            .map(|s| s.trim().to_string())
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                dir.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("hwmon")
+                    .to_string()
+            });
+
+        let Ok(files) = fs::read_dir(&dir) else {
             continue;
         };
 
-        let mut curr_inputs: Vec<(String, f64)> = Vec::new();
-        for (input_key, input_val) in adapter_obj {
-            let Some(input_obj) = input_val.as_object() else {
+        for file in files.flatten() {
+            let fname = file.file_name();
+            let Some(fname_str) = fname.to_str() else {
                 continue;
             };
-
-            for (temp_key, temp_val) in input_obj {
-                if !temp_key.contains("temp") || !temp_key.contains("input") {
-                    continue;
-                }
-                let Some(temp) = temp_val.as_f64() else {
-                    continue;
-                };
-                if temp == 0.0 {
-                    continue;
-                }
-                curr_inputs.push((input_key.clone(), temp));
+            if !fname_str.starts_with("temp") || !fname_str.ends_with("_input") {
+                continue;
             }
-        }
 
-        if curr_inputs.is_empty() {
-            continue;
-        }
+            let prefix = &fname_str[..fname_str.len() - "_input".len()];
+            let label = fs::read_to_string(dir.join(format!("{prefix}_label")))
+                .map(|s| s.trim().to_string())
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| prefix.to_string());
 
-        let mut adapter = Adapter {
-            name: adapter_name.clone(),
-            inputs: Vec::with_capacity(curr_inputs.len()),
-        };
-
-        for (name, temp) in curr_inputs {
-            adapter.inputs.push(Input { name, temp });
+            sensors.push(TempSensor {
+                adapter: adapter.clone(),
+                label,
+                path: file.path(),
+                temp: 0.0,
+            });
         }
-        adapters.push(adapter);
     }
 
-    adapters
+    sensors.sort_by(|a, b| a.adapter.cmp(&b.adapter).then_with(|| a.label.cmp(&b.label)));
+    sensors
 }
 
 fn parse_ec_fan_info(output: &str) -> EcMode {
@@ -179,34 +188,59 @@ fn parse_ec_fan_info(output: &str) -> EcMode {
     EcMode::Unavailable
 }
 
+fn parse_ec_state_file(contents: &str) -> Option<EcMode> {
+    let mut parts = contents.split_whitespace();
+    let auto_flag = parts.next()?;
+    let target = parts.next()?.parse::<i16>().ok()?;
+    if auto_flag == "0" {
+        Some(EcMode::Manual(target.clamp(0, 100) as u8))
+    } else {
+        Some(EcMode::Auto)
+    }
+}
+
+fn write_ec_state_file(path: &Path, mode: EcMode) {
+    let data = match mode {
+        EcMode::Auto => "1 -1\n".to_string(),
+        EcMode::Manual(pct) => format!("0 {}\n", pct.min(100)),
+        EcMode::Unavailable => return,
+    };
+    let _ = fs::write(path, data);
+}
+
 impl App {
     pub fn new() -> Self {
+        let hwmon_root = Path::new(PATH_HWMON);
         Self {
             exit: false,
             show_help: false,
-            lines: Vec::new(),
-            adapters: Vec::new(),
+            lines: Vec::with_capacity(5),
+            sensors: discover_temp_sensors(hwmon_root),
             fan_command: FanCommand::None,
             current_error: String::new(),
             visible_rows: 0,
             scroll_offset: 0,
-            start_row: 0,
-            end_row: 0,
             sorting: Sorting::Temp,
-            asus_hwmon: find_asus_hwmon(),
+            asus_fan_input: find_asus_fan_input(hwmon_root),
+            ec_state_file: ec_state_file_path(),
             ec_mode: EcMode::Auto,
             fan_rpm: None,
             profile: String::from("unknown"),
+            needs_refresh: true,
         }
     }
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
-        while !self.exit {
-            self.read_temperatures();
-            self.read_fan();
+        let mut last_refresh = Instant::now()
+            .checked_sub(REFRESH_INTERVAL)
+            .unwrap_or_else(Instant::now);
 
-            if !self.current_error.is_empty() {
-                self.lines.push(self.current_error.clone());
+        while !self.exit {
+            if self.needs_refresh || last_refresh.elapsed() >= REFRESH_INTERVAL {
+                self.read_temperatures();
+                self.read_fan();
+                last_refresh = Instant::now();
+                self.needs_refresh = false;
             }
 
             let terminal_height = terminal
@@ -214,19 +248,18 @@ impl App {
                 .unwrap_or(ratatui::layout::Size::new(10000, 10000))
                 .height as usize;
 
-            self.visible_rows = terminal_height.saturating_sub(2 + 2 + self.lines.len()) & !1;
+            let info_lines = self.lines.len();
+            self.visible_rows = terminal_height.saturating_sub(2 + 2 + info_lines) & !1;
 
-            let total_inputs: usize = self.adapters.iter().map(|a| a.inputs.len()).sum();
-            let total_rows = total_inputs * 2;
-
+            let active_sensors = self.sensors.iter().filter(|s| s.temp > 0.0).count();
+            let total_rows = active_sensors * 2;
             let max_scroll = total_rows.saturating_sub(self.visible_rows);
             self.scroll_offset = self.scroll_offset.min(max_scroll) & !1;
 
-            self.start_row = self.scroll_offset;
-            self.end_row = (self.scroll_offset + self.visible_rows).min(total_rows);
-
             terminal.draw(|frame| self.draw(frame))?;
-            self.handle_events()?;
+
+            let wait = REFRESH_INTERVAL.saturating_sub(last_refresh.elapsed());
+            self.handle_events(wait)?;
         }
         Ok(())
     }
@@ -276,8 +309,7 @@ impl App {
         }
     }
 
-    fn handle_events(&mut self) -> io::Result<()> {
-        let timeout = Duration::from_secs_f32(1.0);
+    fn handle_events(&mut self, timeout: Duration) -> io::Result<()> {
         if event::poll(timeout)? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
@@ -285,7 +317,7 @@ impl App {
                 }
             }
         }
-        while event::poll(Duration::from_secs_f32(0.0))? {
+        while event::poll(Duration::ZERO)? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
                     self.handle_key_event(key);
@@ -352,6 +384,7 @@ impl App {
             Ok(out) => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 self.ec_mode = parse_ec_fan_info(&stdout);
+                write_ec_state_file(&self.ec_state_file, self.ec_mode);
             }
             Err(_) => {
                 self.ec_mode = EcMode::Unavailable;
@@ -362,12 +395,12 @@ impl App {
     fn read_fan(&mut self) {
         self.lines.clear();
 
-        if self.asus_hwmon.is_none() {
-            self.asus_hwmon = find_asus_hwmon();
+        if self.asus_fan_input.is_none() {
+            self.asus_fan_input = find_asus_fan_input(Path::new(PATH_HWMON));
         }
 
-        self.fan_rpm = self.asus_hwmon.as_ref().and_then(|dir| {
-            fs::read_to_string(dir.join("fan1_input"))
+        self.fan_rpm = self.asus_fan_input.as_ref().and_then(|path| {
+            fs::read_to_string(path)
                 .ok()
                 .and_then(|s| s.trim().parse::<u32>().ok())
         });
@@ -376,18 +409,27 @@ impl App {
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "unknown".to_string());
 
+        // Stay in sync with external controllers (e.g. bar plugin) via shared runtime state file.
+        if self.ec_mode != EcMode::Unavailable {
+            if let Ok(contents) = fs::read_to_string(&self.ec_state_file) {
+                if let Some(mode) = parse_ec_state_file(&contents) {
+                    self.ec_mode = mode;
+                }
+            }
+        }
+
         let status_str = match self.ec_mode {
             EcMode::Auto => "auto",
             EcMode::Manual(_) => "manual",
             EcMode::Unavailable => "readonly",
         };
         let speed_str = match self.fan_rpm {
-            Some(rpm) => format!("{} RPM", rpm),
+            Some(rpm) => format!("{rpm} RPM"),
             None => "N/A".to_string(),
         };
         let level_str = match self.ec_mode {
             EcMode::Auto => "auto".to_string(),
-            EcMode::Manual(pct) => format!("{}%", pct),
+            EcMode::Manual(pct) => format!("{pct}%"),
             EcMode::Unavailable => "N/A".to_string(),
         };
 
@@ -396,6 +438,10 @@ impl App {
         self.lines.push(format!("{:<8} {:>12}", "level:", level_str));
         self.lines
             .push(format!("{:<8} {:>12}", "profile:", self.profile));
+
+        if !self.current_error.is_empty() {
+            self.lines.push(self.current_error.clone());
+        }
     }
 
     fn apply_fan_command(&mut self) {
@@ -406,10 +452,12 @@ impl App {
             FanCommand::None => {}
             FanCommand::Auto => {
                 self.run_ec_setp("-1", EcMode::Auto);
+                self.needs_refresh = true;
             }
             FanCommand::Percent(pct) => {
                 let clamped = pct.min(100);
                 self.run_ec_setp(&clamped.to_string(), EcMode::Manual(clamped));
+                self.needs_refresh = true;
             }
             FanCommand::StepDelta(delta) => {
                 let base = match self.ec_mode {
@@ -418,28 +466,62 @@ impl App {
                 };
                 let next = (base + delta).clamp(0, 100) as u8;
                 self.run_ec_setp(&next.to_string(), EcMode::Manual(next));
+                self.needs_refresh = true;
             }
             FanCommand::CycleProfile => {
-                let next = match self.profile.as_str() {
-                    "quiet" => "Balanced",
-                    "balanced" => "Performance",
-                    _ => "Quiet",
-                };
-                match Command::new("asusctl")
-                    .args(["profile", "set", next])
-                    .output()
-                {
-                    Ok(out) if out.status.success() => {
-                        self.current_error.clear();
-                    }
-                    Ok(out) => {
-                        let err = String::from_utf8_lossy(&out.stderr);
-                        self.current_error = format!("asusctl failed: {}", err.trim());
-                    }
-                    Err(e) => {
-                        self.current_error = format!("Failed to run asusctl: {}", e);
-                    }
+                self.cycle_thermal_profile();
+                self.needs_refresh = true;
+            }
+        }
+    }
+
+    fn cycle_thermal_profile(&mut self) {
+        let (asusctl_name, helper_name, ttp_val) = match self.profile.as_str() {
+            "quiet" => ("Balanced", "balanced", "0"),
+            "balanced" => ("Performance", "performance", "1"),
+            _ => ("Quiet", "quiet", "2"),
+        };
+
+        if let Ok(out) = Command::new("asusctl")
+            .args(["profile", "set", asusctl_name])
+            .output()
+        {
+            if out.status.success() {
+                self.current_error.clear();
+                return;
+            }
+            let err = String::from_utf8_lossy(&out.stderr);
+            self.current_error = format!("asusctl failed: {}", err.trim());
+            return;
+        }
+
+        if Path::new(THERMAL_HELPER_BIN).exists() {
+            match Command::new("sudo")
+                .args(["-n", THERMAL_HELPER_BIN, helper_name])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    self.current_error.clear();
+                    return;
                 }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    self.current_error = format!("thermal profile failed: {}", err.trim());
+                    return;
+                }
+                Err(e) => {
+                    self.current_error = format!("Failed to run {}: {}", THERMAL_HELPER_BIN, e);
+                    return;
+                }
+            }
+        }
+
+        match fs::write(PATH_THROTTLE_POLICY, format!("{ttp_val}\n")) {
+            Ok(()) => self.current_error.clear(),
+            Err(_) => {
+                self.current_error =
+                    "No thermal profile interface (install asusctl or asus-thermal-profile)"
+                        .to_string();
             }
         }
     }
@@ -455,6 +537,7 @@ impl App {
         {
             Ok(out) if out.status.success() => {
                 self.ec_mode = expected_mode;
+                write_ec_state_file(&self.ec_state_file, expected_mode);
                 self.current_error.clear();
             }
             Ok(out) => {
@@ -468,15 +551,15 @@ impl App {
     }
 
     fn read_temperatures(&mut self) {
-        match Command::new("sensors").arg("-j").output() {
-            Ok(output) => {
-                if let Ok(json_str) = std::str::from_utf8(&output.stdout) {
-                    self.adapters = parse_adapters(json_str);
-                }
-            }
-            Err(e) => {
-                self.current_error = format!("Failed to run sensors: {}", e);
-            }
+        if self.sensors.is_empty() {
+            self.sensors = discover_temp_sensors(Path::new(PATH_HWMON));
+        }
+        for sensor in &mut self.sensors {
+            sensor.temp = fs::read_to_string(&sensor.path)
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .map(|milli| milli as f64 / 1000.0)
+                .unwrap_or(0.0);
         }
     }
 }
@@ -485,7 +568,7 @@ fn lines_to_text(lines: &[String]) -> Text<'_> {
     Text::from(
         lines
             .iter()
-            .map(|line| Line::from(line.clone()))
+            .map(|line| Line::from(line.as_str()))
             .collect::<Vec<_>>(),
     )
 }
@@ -523,7 +606,7 @@ impl Widget for &App {
             .block(block_up)
             .render(areas[0], buf);
 
-        // Layout for adapter content
+        // Layout for sensor content
         let inner_area = block_down.inner(areas[1]);
         let padded_area = Rect {
             x: inner_area.x + 1,
@@ -532,13 +615,12 @@ impl Widget for &App {
             height: inner_area.height,
         };
 
-        // Flatten all adapter inputs
-        let mut rows: Vec<(&str, &str, f64)> = vec![];
-        for adapter in &self.adapters {
-            for input in &adapter.inputs {
-                rows.push((&adapter.name, &input.name, input.temp));
-            }
-        }
+        let mut rows: Vec<(&str, &str, f64)> = self
+            .sensors
+            .iter()
+            .filter(|s| s.temp > 0.0)
+            .map(|s| (s.adapter.as_str(), s.label.as_str(), s.temp))
+            .collect();
 
         match self.sorting {
             Sorting::Name => {
@@ -575,7 +657,7 @@ impl Widget for &App {
 
         let mut i = 0;
         for (adapter_name, input_name, temp) in visible_inputs {
-            let label = format!("{} | {}", adapter_name, input_name);
+            let label = format!("{adapter_name} | {input_name}");
             let fill_ratio = (*temp / 100.0).clamp(0.0, 1.0);
             let dot_color = match fill_ratio {
                 t if t < 0.45 => GREEN_LIGHT,
@@ -681,21 +763,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_zenbook_ux3404va_sensors() {
-        let json_str = std::fs::read_to_string("testdata/sensors-zenbook-ux3404va.json").unwrap();
-        let adapters = parse_adapters(&json_str);
-        assert!(adapters.iter().any(|a| a.name == "coretemp-isa-0000"));
-        assert!(adapters.iter().any(|a| a.name == "nvme-pci-0200"));
-        assert!(adapters.iter().any(|a| a.name == "acpitz-acpi-0"));
-        assert!(adapters.iter().any(|a| a.name == "iwlwifi_1-virtual-0"));
+    fn discovers_hwmon_temp_sensors() {
+        let tmp = env::temp_dir().join(format!("asusfan-tui-test-{}", std::process::id()));
+        let hw0 = tmp.join("hwmon0");
+        let hw1 = tmp.join("hwmon1");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&hw0).unwrap();
+        fs::create_dir_all(&hw1).unwrap();
+
+        fs::write(hw0.join("name"), "coretemp\n").unwrap();
+        fs::write(hw0.join("temp1_label"), "Package id 0\n").unwrap();
+        fs::write(hw0.join("temp1_input"), "54000\n").unwrap();
+
+        fs::write(hw1.join("name"), "nvme\n").unwrap();
+        fs::write(hw1.join("temp1_input"), "31000\n").unwrap();
+
+        let sensors = discover_temp_sensors(&tmp);
+        assert_eq!(sensors.len(), 2);
+        assert_eq!(sensors[0].adapter, "coretemp");
+        assert_eq!(sensors[0].label, "Package id 0");
+        assert_eq!(sensors[1].adapter, "nvme");
+        assert_eq!(sensors[1].label, "temp1");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn parses_ec_fan_info_modes() {
-        let manual = "Fan count: 1 (0x30=1)\nFan control: Manual (0x31=1)\n  PWM duty: 102 (40%) (0x35=102)\n";
+        let manual =
+            "Fan count: 1 (0x30=1)\nFan control: Manual (0x31=1)\n  PWM duty: 102 (40%) (0x35=102)\n";
         assert_eq!(parse_ec_fan_info(manual), EcMode::Manual(40));
 
         let auto = "Fan count: 1 (0x30=1)\nFan control: EC automatic (0x31=0)\n";
         assert_eq!(parse_ec_fan_info(auto), EcMode::Auto);
+    }
+
+    #[test]
+    fn parses_shared_ec_state_file() {
+        assert_eq!(parse_ec_state_file("1 -1\n"), Some(EcMode::Auto));
+        assert_eq!(parse_ec_state_file("0 65\n"), Some(EcMode::Manual(65)));
     }
 }

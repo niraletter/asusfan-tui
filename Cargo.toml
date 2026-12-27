@@ -1,6 +1,6 @@
 [package]
 name = "asusfan-tui"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "A TUI for fan control and temperature monitoring on ASUS laptops, built in Rust."
@@ -12,4 +12,9 @@ categories = ["command-line-utilities"]
 [dependencies]
 crossterm = "0.29.0"
 ratatui = "0.29.0"
-serde_json = "1.0.143"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "z"
